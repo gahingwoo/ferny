@@ -24,14 +24,21 @@ import shlex
 import signal
 import subprocess
 import tempfile
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 from . import ssh_errors
 from .interaction_agent import InteractionAgent, InteractionError, InteractionHandler, write_askpass_to_tmpdir
 
-prctl = ctypes.CDLL(None).prctl
 logger = logging.getLogger(__name__)
 PR_SET_PDEATHSIG = 1
+
+# prctl() is Linux-only.  Elsewhere we skip asking the kernel to kill ssh when
+# we exit.
+prctl: 'Callable[..., int] | None'
+try:
+    prctl = ctypes.CDLL(None).prctl
+except AttributeError:
+    prctl = None
 
 
 @functools.lru_cache()
@@ -91,7 +98,12 @@ class Session(SubprocessContext, InteractionHandler):
                       pkcs11: 'str | None' = None,
                       port: 'int | None' = None,
                       interaction_responder: 'InteractionHandler | None' = None) -> None:
-        rundir = os.path.join(os.environ.get('XDG_RUNTIME_DIR', '/run'), 'ferny')
+        # Without XDG_RUNTIME_DIR, use /run, or the temporary directory on
+        # systems that don't have /run (macOS)
+        runtime_dir = os.environ.get('XDG_RUNTIME_DIR')
+        if not runtime_dir:
+            runtime_dir = '/run' if os.path.isdir('/run') else tempfile.gettempdir()
+        rundir = os.path.join(runtime_dir, 'ferny')
         os.makedirs(rundir, exist_ok=True)
         self._controldir = tempfile.TemporaryDirectory(dir=rundir)
         self._controlsock = f'{self._controldir.name}/socket'
@@ -148,7 +160,7 @@ class Session(SubprocessContext, InteractionHandler):
             *('ssh', *args, '--', destination), env=env,
             start_new_session=True, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL, stderr=agent,  # type: ignore
-            preexec_fn=lambda: prctl(PR_SET_PDEATHSIG, signal.SIGKILL))
+            preexec_fn=(lambda: prctl(PR_SET_PDEATHSIG, signal.SIGKILL)) if prctl else None)
 
         # This is tricky: we need to clean up the subprocess, but only in case
         # if failure.  Otherwise, we keep it around.
